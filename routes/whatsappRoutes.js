@@ -560,6 +560,9 @@ function teamInbox(row, user, profile) {
 
 router.get('/conversations', protect, authorize(...OPERATIONS), async (req, res, next) => {
   try {
+    // Chats idle past the automatic hand back limit go back to the bot
+    // first, so every card shows who is really handling it (services/waChat.js).
+    await waChat.sweepIdle().catch(() => {});
     const parsedDays = parseInt(req.query.days, 10);
     const days = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 7;
     const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
@@ -627,7 +630,7 @@ router.get('/conversations', protect, authorize(...OPERATIONS), async (req, res,
           conv: {
             assignedTo: '$_conv.assignedTo', assignedToName: '$_conv.assignedToName', assignedAt: '$_conv.assignedAt',
             rev: '$_conv.rev', intro: '$_conv.intro', handoverFrom: '$_conv.handoverFrom', handovers: '$_conv.handovers',
-            mode: '$_conv.mode', modeAt: '$_conv.modeAt', modeByName: '$_conv.modeByName',
+            mode: '$_conv.mode', modeAt: '$_conv.modeAt', modeByName: '$_conv.modeByName', lastStaffReplyAt: '$_conv.lastStaffReplyAt',
           },
           lastMessage: { $arrayElemAt: ['$_lastMessage', 0] },
         },

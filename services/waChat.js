@@ -16,6 +16,15 @@
  *   to bot", or when the owner unassigns the chat (nobody would be
  *   watching it). Any failure to read the mode lets the bot run as before.
  *
+ * Automatic hand back: a human-mode chat with no staff message for
+ *   WA_AUTO_HANDBACK_MINUTES (default 120; 0 turns it off) — counted from
+ *   the later of the takeover and the last staff message — goes back to
+ *   the bot (history 'handback', via 'idle'). Checked by a sweep every
+ *   5 minutes (startAutoHandback, from server.js), and also the moment
+ *   the customer writes, so the bot answers that very message. Atomic:
+ *   a staff reply landing at the same instant keeps the chat human.
+ *   Nothing is sent to the customer when it happens.
+ *
  * Staff send (text, ambulance gallery photo, uploaded photo):
  *   owner on any chat; a telecaller only on a chat assigned to them; only
  *   inside WhatsApp's 24-hour window from the customer's last inbound
@@ -39,7 +48,7 @@ const WaChatMedia = require('../models/WaChatMedia');
 const whatsapp = require('./whatsappService');
 const messageLog = require('./waMessageLog');
 const gallery = require('./waGallery');
-const { windowOf } = require('./waIntro');
+const { windowOf, windowFrom } = require('./waIntro');
 const { normalisePhone } = require('../utils/phone');
 const { revealPhones } = require('../utils/phoneViewer');
 
@@ -88,8 +97,145 @@ function chatActionsFor(conv, user, win) {
   };
 }
 
+// ── Automatic hand back ────────────────────────────────────────────────
+const AUTO_BY_NAME = 'SaveLife (automatic)';
+const SWEEP_MS = 5 * 60 * 1000;
+const SWEEP_BATCH = 200;
+
+// Minutes of no staff reply before a human-mode chat goes back to the bot.
+function autoHandbackMinutes() {
+  const raw = process.env.WA_AUTO_HANDBACK_MINUTES;
+  const n = raw === undefined || raw === '' ? 120 : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 120;
+}
+
+const time = (d) => (d ? new Date(d).getTime() : NaN);
+
+// When staff last acted on a human-mode chat: the later of the takeover
+// and the last staff message (as recorded on the conversation).
+function idleSince(conv) {
+  const t = Math.max(time(conv?.modeAt) || 0, time(conv?.lastStaffReplyAt) || 0);
+  return t ? new Date(t) : null;
+}
+
+// When the bot will take a human-mode chat back, or null.
+function autoHandbackAt(conv) {
+  const min = autoHandbackMinutes();
+  const since = idleSince(conv);
+  if (modeOf(conv) !== 'human' || !min || !since) return null;
+  return new Date(since.getTime() + min * 60000);
+}
+
+// The newest staff message in the log (a send in flight counts) — the
+// truth, also for replies made before lastStaffReplyAt existed.
+async function lastStaffMessageAt(phone10) {
+  const m = await WhatsAppMessage.findOne({ phone: phone10, direction: 'outbound', sender: 'staff', status: { $in: ['sending', 'sent', 'delivered', 'read'] } })
+    .sort({ at: -1, _id: -1 }).select('at').lean();
+  return m?.at || null;
+}
+
+/**
+ * Hands `conv` (a lean WhatsAppConversation) back to the bot if it has
+ * been in human mode with no staff message for the limit. True when this
+ * call handed it back. Only ever changes the chat it read, as it read it.
+ */
+async function handBackIfIdle(conv, now = new Date()) {
+  const min = autoHandbackMinutes();
+  if (!min || modeOf(conv) !== 'human') return false;
+  const cutoff = now.getTime() - min * 60000;
+  const since = idleSince(conv);
+  if (since && since.getTime() > cutoff) return false;
+  const lastMsg = await lastStaffMessageAt(conv.phone);
+  if (lastMsg && time(lastMsg) > cutoff) {
+    // A reply the conversation did not record yet: record it, keep human.
+    await WhatsAppConversation.updateOne({ _id: conv._id }, { $max: { lastStaffReplyAt: lastMsg } });
+    return false;
+  }
+  const r = await WhatsAppConversation.updateOne(
+    // Exactly as read: a takeover or reply since then wins.
+    { _id: conv._id, mode: 'human', modeAt: conv.modeAt ?? null, lastStaffReplyAt: conv.lastStaffReplyAt ?? null },
+    {
+      $set: { mode: 'bot', modeAt: now, modeByName: AUTO_BY_NAME },
+      $unset: { modeBy: 1 },
+      $push: { history: { type: 'handback', at: now, byName: AUTO_BY_NAME, via: 'idle' } },
+    },
+  );
+  return r.modifiedCount > 0;
+}
+
+/** Every human-mode chat idle past the limit goes back to the bot. Returns how many. */
+async function sweepIdle(now = new Date()) {
+  const min = autoHandbackMinutes();
+  if (!min || mongoose.connection.readyState !== 1) return 0;
+  const cutoff = new Date(now.getTime() - min * 60000);
+  const due = await WhatsAppConversation.find({
+    mode: 'human',
+    $and: [
+      { $or: [{ modeAt: null }, { modeAt: { $lte: cutoff } }] },
+      { $or: [{ lastStaffReplyAt: null }, { lastStaffReplyAt: { $lte: cutoff } }] },
+    ],
+  }).limit(SWEEP_BATCH).lean();
+  let n = 0;
+  for (const conv of due) {
+    try { if (await handBackIfIdle(conv, now)) n += 1; } catch (err) { console.error('[waChat] auto hand back failed:', err.message); }
+  }
+  if (n) console.log(`[waChat] ${n} chat(s) handed back to the bot (no staff reply for ${min} min)`);
+  return n;
+}
+
+let sweepTimer = null;
+function startAutoHandback() {
+  if (sweepTimer || !autoHandbackMinutes()) return;
+  const run = () => sweepIdle().catch((err) => console.error('[waChat] auto hand back sweep failed:', err.message));
+  sweepTimer = setInterval(run, SWEEP_MS);
+  if (sweepTimer.unref) sweepTimer.unref();
+  const first = setTimeout(run, 30000);
+  if (first.unref) first.unref();
+}
+
 function modeState(conv) {
-  return { value: modeOf(conv), at: conv?.modeAt || null, byName: conv?.modeByName || null };
+  return {
+    value: modeOf(conv), at: conv?.modeAt || null, byName: conv?.modeByName || null,
+    autoHandbackAt: autoHandbackAt(conv), autoHandbackMinutes: autoHandbackMinutes() || null,
+  };
+}
+
+/**
+ * Every chat in human mode (the owner's list), soonest automatic hand
+ * back first. Overdue ones are handed back first, so the list is current.
+ */
+async function humanChats(now = new Date()) {
+  await sweepIdle(now);
+  const convs = await WhatsAppConversation.find({ mode: 'human' }).sort({ modeAt: 1 }).limit(500).lean();
+  const phones = convs.map((c) => c.phone);
+  const [contacts, lastMsgs, lastStaff] = await Promise.all([
+    WhatsAppContact.find({ phone: { $in: phones } }).select('phone lastInboundAt').lean(),
+    WhatsAppMessage.aggregate([
+      { $match: { phone: { $in: phones } } },
+      { $sort: { at: -1, _id: -1 } },
+      { $group: { _id: '$phone', m: { $first: { direction: '$direction', sender: '$sender', type: '$type', body: '$body', at: '$at' } } } },
+    ]),
+    WhatsAppMessage.aggregate([
+      { $match: { phone: { $in: phones }, direction: 'outbound', sender: 'staff', status: { $in: ['sending', 'sent', 'delivered', 'read'] } } },
+      { $group: { _id: '$phone', at: { $max: '$at' } } },
+    ]),
+  ]);
+  const inbound = new Map(contacts.map((c) => [c.phone, c.lastInboundAt]));
+  const last = new Map(lastMsgs.map((x) => [x._id, x.m]));
+  const staff = new Map(lastStaff.map((x) => [x._id, x.at]));
+  return convs.map((conv) => {
+    const replied = Math.max(time(conv.lastStaffReplyAt) || 0, time(staff.get(conv.phone)) || 0);
+    const c = { ...conv, lastStaffReplyAt: replied ? new Date(replied) : null };
+    const win = windowFrom(inbound.get(conv.phone), now.getTime());
+    return {
+      phone: conv.phone,
+      conv: c,
+      lastStaffReplyAt: c.lastStaffReplyAt,
+      lastCustomerAt: inbound.get(conv.phone) || null,
+      window: { open: win.open, closesAt: win.closesAt },
+      lastMessage: lastMessagePreview(last.get(conv.phone)),
+    };
+  }).sort((a, b) => time(autoHandbackAt(a.conv)) - time(autoHandbackAt(b.conv)));
 }
 
 // ── Webhook ────────────────────────────────────────────────────────────
@@ -104,8 +250,10 @@ async function onInbound(message) {
     if (mongoose.connection.readyState !== 1) return false;
     const ten = normalisePhone(message?.from);
     if (ten.length !== 10) return false;
-    const human = await WhatsAppConversation.exists({ phone: ten, mode: 'human' });
+    const human = await WhatsAppConversation.findOne({ phone: ten, mode: 'human' }).lean();
     if (!human) return false;
+    // Idle past the limit: back to the bot, which answers this message.
+    if (await handBackIfIdle(human)) return false;
     // The 24-hour window: services/locationRequests.onInbound (skipped
     // now) writes this for every other message.
     await WhatsAppContact.updateOne({ phone: ten }, { $set: { lastInboundAt: new Date() } }, { upsert: true }).catch(() => {});
@@ -194,8 +342,12 @@ async function finalise(row, r) {
   }
 }
 
-async function afterStaffSend(phone10, user, conv) {
-  if (modeOf(conv) !== 'human') await writeMode(phone10, user, 'human', 'reply');
+// After a staff message went out: record it (the automatic hand back
+// counts from it) and make sure the chat is human — re-checked, not taken
+// from the view read before sending, so a hand back in between is undone.
+async function afterStaffSend(phone10, user) {
+  await writeMode(phone10, user, 'human', 'reply'); // no-op when already human
+  await WhatsAppConversation.updateOne({ phone: phone10 }, { $max: { lastStaffReplyAt: new Date() } });
 }
 
 const staffFields = (phone10, user, extra) => ({
@@ -215,7 +367,7 @@ async function sendText(phone10, user, { text, clientMsgId } = {}) {
   const r = await whatsapp.sendTextResult(waTo(phone10), body, { log: false });
   await finalise(claim.row, r);
   if (!r.ok) return fail(502, 'WHATSAPP', `WhatsApp did not send the message: ${r.error?.message || 'unknown error'}.`);
-  await afterStaffSend(phone10, user, pre.conv);
+  await afterStaffSend(phone10, user);
   return { ok: true, message: await WhatsAppMessage.findById(claim.row._id).lean() };
 }
 
@@ -265,7 +417,7 @@ async function sendImage(phone10, user, { galleryId, dataUrl, caption, clientMsg
   const r = await whatsapp.sendImageResult(waTo(phone10), up.data.id, text || undefined, { log: false });
   await finalise(claim.row, r);
   if (!r.ok) return fail(502, 'WHATSAPP', `WhatsApp did not send the photo: ${r.error?.message || 'unknown error'}.`);
-  await afterStaffSend(phone10, user, pre.conv);
+  await afterStaffSend(phone10, user);
   return { ok: true, message: await WhatsAppMessage.findById(claim.row._id).lean() };
 }
 
@@ -333,5 +485,6 @@ function lastMessagePreview(m) {
 module.exports = {
   onInbound, setMode, writeMode, sendText, sendImage, thread, events, loggedKinds, present, lastMessagePreview,
   chatActionsFor, modeState, permission, maskDigits, parseImageDataUrl,
+  handBackIfIdle, sweepIdle, startAutoHandback, humanChats, autoHandbackAt, autoHandbackMinutes,
   TEXT_MAX, CAPTION_MAX, IMAGE_MAX_BYTES, WINDOW_CLOSED,
 };

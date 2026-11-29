@@ -27,6 +27,9 @@
  *   GET   /:ref/media/:id          a photo staff uploaded in this chat
  *   POST  /:ref/takeover           bot stops replying to this customer
  *   POST  /:ref/handback           bot resumes
+ *   GET   /human-mode              owner: every chat the bot is paused on
+ *                                  (who, since when, last staff reply, when
+ *                                  it goes back to the bot automatically)
  *   Sends and takeover: owner on any chat, a telecaller on their own chats;
  *   sends only inside the 24-hour window — all enforced here.
  * Owner + telecallers (OPERATIONS). Manual assignment + claim only — no
@@ -41,6 +44,7 @@ const WhatsAppConversation = require('../models/WhatsAppConversation');
 const StaffProfile = require('../models/StaffProfile');
 const { phoneFromRef, maskPhone, customerRef } = require('../utils/customerPhone');
 const { normalisePhone } = require('../utils/phone');
+const { fullPhone } = require('../utils/phoneViewer');
 const intro = require('../services/waIntro');
 const chat = require('../services/waChat');
 const gallery = require('../services/waGallery');
@@ -129,6 +133,30 @@ router.delete('/gallery/:id/photo', authorize('owner'), async (req, res, next) =
     if (!preset) return res.status(404).json({ success: false, message: 'Unknown ambulance photo.' });
     await WaGalleryPhoto.updateOne({ key: preset.id }, { $unset: { photo: 1 }, $set: { updatedBy: req.user._id, updatedByName: req.user.name } });
     return res.json({ success: true });
+  } catch (err) { next(err); }
+});
+
+// ── Chats in human mode (owner; before /:ref, which would match it) ──────
+router.get('/human-mode', authorize('owner'), async (req, res, next) => {
+  try {
+    const rows = await chat.humanChats();
+    return res.json({
+      success: true,
+      autoHandbackMinutes: chat.autoHandbackMinutes() || null,
+      chats: rows.map((r) => ({
+        // Same form as the conversation list's rows (91 + 10 digits), so the
+        // CRM can match a chat here to its row there.
+        customerRef: customerRef(`91${r.phone}`),
+        phoneMasked: maskPhone(r.phone),
+        phone: fullPhone(r.phone), // owner only (utils/phoneViewer)
+        assignee: r.conv.assignedTo ? { _id: r.conv.assignedTo, name: r.conv.assignedToName } : null,
+        mode: chat.modeState(r.conv),
+        lastStaffReplyAt: r.lastStaffReplyAt,
+        lastCustomerAt: r.lastCustomerAt,
+        window: r.window,
+        lastMessage: r.lastMessage,
+      })),
+    });
   } catch (err) { next(err); }
 });
 
@@ -229,6 +257,8 @@ router.get('/:ref/messages', async (req, res, next) => {
   try {
     const phone10 = phoneOf(req);
     if (!phone10) return res.status(404).json({ success: false, message: 'Chat not found.' });
+    const before = await WhatsAppConversation.findOne({ phone: phone10, mode: 'human' }).lean();
+    if (before) await chat.handBackIfIdle(before).catch(() => {});
     const [page, conv, kinds, state] = await Promise.all([
       chat.thread(phone10, { before: req.query.before }),
       WhatsAppConversation.findOne({ phone: phone10 }).lean(),

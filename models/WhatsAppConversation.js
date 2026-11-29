@@ -46,6 +46,11 @@ const WhatsAppConversationSchema = new mongoose.Schema({
   modeAt        : { type: Date },
   modeBy        : { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   modeByName    : { type: String },
+  // The last time a staff member's message to this customer was sent
+  // (services/waChat.js). With modeAt it is what "no staff reply for
+  // 2 hours" is measured from: a human-mode chat idle that long is handed
+  // back to the bot automatically (history 'handback', via 'idle').
+  lastStaffReplyAt: { type: Date },
   history       : [{
     _id   : false,
     type  : { type: String, enum: ['assigned', 'claimed', 'unassigned', 'takeover', 'handback'] },
@@ -54,7 +59,7 @@ const WhatsAppConversationSchema = new mongoose.Schema({
     byName: String,
     from  : String,
     to    : String,
-    via   : String, // takeover/handback: 'button' | 'reply' | 'unassigned'
+    via   : String, // takeover/handback: 'button' | 'reply' | 'unassigned' | 'idle' (automatic)
   }],
   intro: {
     ...sent,

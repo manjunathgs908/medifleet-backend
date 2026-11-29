@@ -133,3 +133,8 @@ const server = app.listen(PORT, () => {
 // (/api/ai-caller/stream) and live call capture (/api/call-capture/stream);
 // every other upgrade request is left alone, as before.
 require('./services/aiCaller/streamServer').attach(server);
+
+// WhatsApp two-way chat: a chat a staff member took over goes back to the
+// booking bot after WA_AUTO_HANDBACK_MINUTES (default 120) with no staff
+// reply — checked every 5 minutes (services/waChat.js).
+require('./services/waChat').startAutoHandback();

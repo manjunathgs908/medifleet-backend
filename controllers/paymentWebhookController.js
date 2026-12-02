@@ -48,6 +48,9 @@ exports.handleWebhook = async (req, res) => {
     // matches one of a bill's orders in INR; anything else is kept as a
     // provider issue for the owner to review — never silently dropped.
     const event = req.body;
+    if (event?.event === 'payment_link.paid') {
+      await require('../services/paymentLinkWebhook')(event);
+    }
     if (event?.event === 'payment.captured') {
       const payment = event.payload?.payment?.entity || {};
       const paymentId = typeof payment.id === 'string' ? payment.id : null;
@@ -61,7 +64,8 @@ exports.handleWebhook = async (req, res) => {
       const bill = orderId ? await Bill.findOne({ $or: [{ 'razorpayOrders.orderId': orderId }, { razorpayOrderId: orderId }] }) : null;
       const order = bill && orderOf(bill, orderId);
       if (!bill || !order) {
-        await issue('unknown_order');
+        const Payment = require('../models/Payment');
+        if (!(await Payment.exists({ 'provider.paymentId': paymentId }))) await issue('unknown_order');
       } else if (payment.currency !== 'INR' || (order.currency && order.currency !== 'INR')) {
         await issue('currency', { bill: bill._id });
       } else if (!Number.isInteger(amount) || amount <= 0) {

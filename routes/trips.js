@@ -3,6 +3,9 @@ const express = require('express');
 const router = express.Router();
 const tripCtrl = require('../controllers/tripController');
 const paymentCtrl = require('../controllers/paymentController');
+const paymentLinkCtrl = require('../controllers/paymentLinkController');
+const { requireCustomer } = require('../middleware/customerAuth');
+const paymentLinkLimiter = require('express-rate-limit')({ windowMs: 60000, max: 10, standardHeaders: true, legacyHeaders: false });
 const tripCallCtrl = require('../controllers/tripCallController');
 const tripVoipCtrl = require('../controllers/tripVoipController');
 // protectUserOrOwner on the two read routes only — a fleet Owner needs to
@@ -10,6 +13,9 @@ const tripVoipCtrl = require('../controllers/tripVoipController');
 // looks subjects up in the User collection. Every other route here stays
 // on protect(). See middleware/auth.js.
 const { protect, protectUserOrOwner, authorize, optionalStaff, OPERATIONS } = require('../middleware/auth');
+
+router.get('/customer-history', requireCustomer, paymentLinkCtrl.history);
+router.post('/:id/payment/link', requireCustomer, paymentLinkLimiter, paymentLinkCtrl.createLink);
 
 router.post('/send-otp',   tripCtrl.sendBookingOtp);
 router.post('/verify-otp', tripCtrl.verifyBookingOtp);

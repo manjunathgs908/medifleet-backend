@@ -1037,6 +1037,15 @@ const billSchema = new Schema(
     // ── Razorpay gateway references — set by paymentController.
     // createOrder/verifyPayment. Only populated for the 'online' path;
     // stay undefined for cash/manual-UPI bills. ──
+    paymentLinkCreating: Boolean,
+    paymentLinkReference: String,
+    paymentLinkAmountPaise: Number,
+    razorpayPaymentLink: {
+      id: String,
+      amountPaise: Number,
+      url: String,
+      createdAt: Date,
+    },
     razorpayOrderId  : { type: String },
     razorpayPaymentId: { type: String },
     razorpayOrderAmountPaise: { type: Number }, // what the latest order asks for (the balance when it was created)

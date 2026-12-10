@@ -322,7 +322,7 @@ describe('routes: owner only', () => {
   it('every invoicing route is behind login and the owner role', async () => {
     const router = require('../routes/invoicing');
     const routes = router.stack.filter((l) => l.route);
-    expect(routes.length).toBe(23);
+    expect(routes.length).toBe(24); // +1: POST /invoices/:id/convert-to-tax-invoice (proforma)
     for (const l of routes) {
       expect(l.route.stack.length).toBe(3);
       const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json() { return this; } };

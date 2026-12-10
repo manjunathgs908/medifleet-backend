@@ -16,6 +16,9 @@
 //   makes it a tax invoice.
 //   Reverse charge: the tax is worked out and shown, but the recipient pays
 //   it — it is not added to what the customer owes us.
+//   Proforma invoice: the same GST maths and breakup, but NOT a tax
+//   invoice — its own PI/ number series, never in GST returns, never
+//   money owed (it is not 'issued': it is 'sent', then 'converted').
 // ============================================================
 
 const { financialYear } = require('./payments');
@@ -41,7 +44,14 @@ const TAX_TYPES = ['taxable', 'exempt', 'nil', 'non_gst'];
 // Rates GST uses. Which applies to which service is the owner's setting.
 const GST_RATES = [0, 0.1, 0.25, 1.5, 3, 5, 6, 12, 18, 28, 40];
 const PARTY_KINDS = ['registered', 'unregistered', 'consumer'];
+// The statutory documents (GSTR-1, GST totals, receivables). A proforma is
+// not one of them; ALL_DOC_TYPES is what an invoice record may be.
 const DOC_TYPES = ['tax_invoice', 'bill_of_supply'];
+const ALL_DOC_TYPES = [...DOC_TYPES, 'proforma'];
+// Only real tax invoices / bills of supply that were numbered (issued, or
+// issued then cancelled) — the filter any GSTR-1 export or GST total must
+// use. Proformas and drafts never match it.
+const statutoryFilter = () => ({ docType: { $in: DOC_TYPES }, status: { $in: ['issued', 'cancelled'] } });
 
 // ── GSTIN ─────────────────────────────────────────────────────
 const normaliseGstin = (v) => String(v || '').trim().toUpperCase();
@@ -171,7 +181,8 @@ function computeInvoice({ lines = [], placeOfSupply, roundOff = true }) {
 
 // ── Numbering ─────────────────────────────────────────────────
 // Rule 46: unique in the financial year, at most 16 characters.
-const SERIES_PREFIX = { tax_invoice: '', bill_of_supply: 'BS/' };
+// Proforma (non-statutory): its own series, PI/2026-27/1, PI/2026-27/2, …
+const SERIES_PREFIX = { tax_invoice: '', bill_of_supply: 'BS/', proforma: 'PI/' };
 const formatNumber = (docType, fy, seq) => `${SERIES_PREFIX[docType]}${fy}/${seq}`;
 
 // ── Amount in words (Indian system) ───────────────────────────
@@ -207,7 +218,7 @@ function amountInWords(paise) {
 }
 
 module.exports = {
-  STATES, stateName, isStateCode, SUPPLIER_STATE, TAX_TYPES, GST_RATES, PARTY_KINDS, DOC_TYPES,
+  STATES, stateName, isStateCode, SUPPLIER_STATE, TAX_TYPES, GST_RATES, PARTY_KINDS, DOC_TYPES, ALL_DOC_TYPES, statutoryFilter,
   normaliseGstin, gstinProblem, stateOfGstin, codeProblem, parseRupees, parseQty,
   computeLine, computeInvoice, formatNumber, amountInWords, financialYear,
 };

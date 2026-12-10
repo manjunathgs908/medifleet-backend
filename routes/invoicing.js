@@ -39,6 +39,9 @@ router.delete('/invoices/:id',  ...owner, ctrl.deleteDraft);        // drafts on
 router.post('/invoices/:id/issue',    ...owner, ctrl.issueInvoice);
 router.post('/invoices/:id/cancel',   ...owner, ctrl.cancelInvoice);
 router.post('/invoices/:id/payments', ...owner, ctrl.recordPayment);
+// Proforma → a NEW tax invoice (or bill of supply, if every line is exempt)
+// with the next real number; the proforma is kept, marked converted, linked.
+router.post('/invoices/:id/convert-to-tax-invoice', ...owner, ctrl.convertProforma);
 // Permanently delete a CANCELLED tax invoice with no money received
 // (preview first; the run needs DELETE). Frees its number if it was the last.
 router.get ('/invoices/:id/delete-cancelled', ...owner, ctrl.previewDeleteCancelled);

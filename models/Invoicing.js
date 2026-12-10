@@ -12,6 +12,11 @@
  *   salesinvoices    tax invoices and bills of supply. Drafts are editable;
  *                    an issued invoice is frozen (its party is copied in as
  *                    it stood) and can only be cancelled.
+ *                    Also proforma invoices (docType 'proforma'): the same
+ *                    lines and GST, but non-statutory — draft → sent (PI/
+ *                    number) → converted (to a new tax invoice / bill of
+ *                    supply, linked both ways) or cancelled. Never 'issued',
+ *                    so never in party balances, payments or GST returns.
  *   documentcounters one number sequence per series per financial year.
  *   billingsettings  one document: bank details, UPI, default terms, where
  *                    each series starts.
@@ -21,7 +26,7 @@
  */
 const mongoose = require('mongoose');
 const { Schema } = mongoose;
-const { TAX_TYPES, PARTY_KINDS, DOC_TYPES } = require('../services/gst');
+const { TAX_TYPES, PARTY_KINDS, ALL_DOC_TYPES } = require('../services/gst');
 
 const addressSchema = new Schema({
   line1: String, line2: String, city: String, pincode: String,
@@ -98,11 +103,13 @@ const paymentSchema = new Schema({
 }, { _id: true });
 
 const salesInvoiceSchema = new Schema({
-  status  : { type: String, enum: ['draft', 'issued', 'cancelled'], default: 'draft', index: true },
-  docType : { type: String, enum: DOC_TYPES },   // set from the lines
+  // Tax invoice / bill of supply: draft → issued → cancelled.
+  // Proforma: draft → sent → converted | cancelled (never 'issued').
+  status  : { type: String, enum: ['draft', 'issued', 'sent', 'converted', 'cancelled'], default: 'draft', index: true },
+  docType : { type: String, enum: ALL_DOC_TYPES }, // tax/BoS set from the lines; 'proforma' when chosen
   fy      : String,                              // '2026-27' — set at issue
   seq     : Number,
-  number  : String,                              // '2026-27/59', 'BS/2026-27/1' — set at issue
+  number  : String,                              // '2026-27/59', 'BS/2026-27/1', 'PI/2026-27/3' — set at issue
   date    : { type: Date, required: true },      // the invoice date (IST day, stored as its IST midnight)
 
   party        : { type: Schema.Types.ObjectId, ref: 'Party', required: true, index: true },
@@ -152,6 +159,14 @@ const salesInvoiceSchema = new Schema({
   // amounts/GST/party changed and the total before and after.
   edits: { type: [{ _id: false, at: Date, by: { type: Schema.Types.ObjectId, ref: 'User' }, byName: String, financial: Boolean, changed: [String], totalBeforePaise: Number, totalAfterPaise: Number }], default: undefined },
   rev        : { type: Number, default: 0 },   // drafts: an edit from a stale screen is refused
+  // Proforma → tax invoice (invoicingController.convertProforma). On the
+  // proforma: the invoice made from it. On that invoice: the proforma.
+  convertedToInvoiceId: { type: Schema.Types.ObjectId, ref: 'SalesInvoice' },
+  convertedToNumber   : String,
+  convertedAt         : Date,
+  convertedBy         : { type: Schema.Types.ObjectId, ref: 'User' },
+  proformaRef         : { type: Schema.Types.ObjectId, ref: 'SalesInvoice' },
+  proformaNumber      : String,
 }, { timestamps: true });
 // A number is used once in its financial year.
 salesInvoiceSchema.index({ number: 1 }, { unique: true, partialFilterExpression: { number: { $type: 'string' } } });

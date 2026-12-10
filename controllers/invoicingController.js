@@ -9,6 +9,13 @@
 //
 // Invoices: draft (editable, no number) → issued (number given, party
 // frozen, nothing editable) → cancelled (number kept, shown as cancelled).
+//
+// Proforma invoices (docType 'proforma', chosen in the editor): the same
+// lines and GST maths, but non-statutory. draft → sent (issueInvoice gives
+// the next PI/2026-27/N from its own counter) → converted (convertProforma
+// makes a NEW tax invoice with the next real number) or cancelled. A
+// proforma is never 'issued', so every 'issued'-only rule — party
+// balances, payments, monthly repeat, the series tools — leaves it out.
 // ============================================================
 const mongoose = require('mongoose');
 const { Party, CatalogItem, SalesInvoice, DocumentCounter, BillingSettings } = require('../models/Invoicing');
@@ -45,6 +52,21 @@ const DEFAULT_TERMS = [
   '5. E. & O.E. (Errors and Omissions Excepted).',
 ].join('\n');
 exports.DEFAULT_TERMS = DEFAULT_TERMS;
+
+// Printed on every proforma unless it has its own terms (Settings' terms
+// are for tax invoices and bills of supply only). Wording from the owner.
+const PROFORMA_TERMS = [
+  '1. This is a proforma invoice issued for approval and advance-payment purposes only. It is not a tax invoice and is not valid for input tax credit (ITC).',
+  '2. This proforma is valid for 15 days from the date of issue.',
+  '3. Please mention this proforma number on your purchase order and payment.',
+  '4. A GST tax invoice will be issued after the service has been rendered.',
+  '5. Payment as per the agreed terms; advance payable as applicable.',
+  '6. E. & O.E. (Errors and Omissions Excepted).',
+].join('\n');
+exports.PROFORMA_TERMS = PROFORMA_TERMS;
+// Printed prominently on every proforma.
+const PROFORMA_NOTICE = 'This is a Proforma Invoice, not a tax invoice. Not valid for input tax credit (ITC). A tax invoice will be issued after the service is rendered.';
+const isProforma = (inv) => inv?.docType === 'proforma';
 
 const paymentState = (inv) => {
   const total = inv.totals?.grandTotalPaise || 0;
@@ -296,7 +318,21 @@ async function draftFromBody(body, { party: knownParty } = {}) {
   const roundOff = body.roundOff !== false;
   const { problems: cp, invoice } = gst.computeInvoice({ lines, placeOfSupply, roundOff });
   problems.push(...cp);
-  const paymentMode = body.paymentMode === 'cash' ? 'cash' : 'credit';
+  // The document type chosen in the editor. A proforma is a free choice.
+  // Tax invoice vs bill of supply is decided by the lines (Rule 46 / 49):
+  // a choice that contradicts them is a problem (blocks issue). No choice
+  // sent (older screens, monthly drafts): the lines decide, as before.
+  const wanted = gst.ALL_DOC_TYPES.includes(body.docType) ? body.docType : null;
+  const proforma = wanted === 'proforma';
+  let docTypeConflict = null;
+  if (wanted && !proforma && lines.length && wanted !== invoice.docType) {
+    docTypeConflict = invoice.docType === 'bill_of_supply'
+      ? 'Every line is exempt, nil-rated or non-GST, so this must be a bill of supply — choose "Bill of supply", or add a taxable line.'
+      : 'A line is taxable, so this must be a tax invoice — choose "Tax invoice", or make every line exempt / nil / non-GST.';
+    problems.push(docTypeConflict);
+  }
+  // A proforma is never a cash sale (nothing is paid against it here).
+  const paymentMode = !proforma && body.paymentMode === 'cash' ? 'cash' : 'credit';
   // The site this invoice is for — optional; a site name is needed if any
   // of it is given.
   const sl = body.serviceLocation || {};
@@ -305,9 +341,13 @@ async function draftFromBody(body, { party: knownParty } = {}) {
   if (hasSite && !serviceLocation.siteName) problems.push('Service location: give the site name.');
   return {
     party, problems,
+    // What the lines make: a proforma converts into this.
+    linesMake: invoice.docType,
+    // Saving is refused while set (the live preview only shows it).
+    docTypeConflict,
     doc: {
       party: party._id, date, placeOfSupply, roundOff, paymentMode,
-      docType: invoice.docType, supplyType: invoice.supplyType, reverseCharge: invoice.reverseCharge,
+      docType: proforma ? 'proforma' : invoice.docType, supplyType: invoice.supplyType, reverseCharge: invoice.reverseCharge,
       lines: invoice.lines, totals: invoice.totals, taxSummary: invoice.taxSummary,
       serviceLocation: hasSite ? serviceLocation : undefined,
       description: text(body.description, 300), terms: text(body.terms, 2000), notes: text(body.notes, 1000),
@@ -334,6 +374,8 @@ async function issueProblems(inv, party, now = new Date(), { numbered = null } =
     if (p) problems.push(`Line ${i + 1}: ${p}`);
   });
   if (inv.date > now) problems.push('The invoice date cannot be in the future.');
+  // A proforma is not statutory: its numbers need not run in date order.
+  if (isProforma(inv)) return problems;
   const fy = gst.financialYear(inv.date);
   const numberedSeries = { docType: inv.docType, fy, status: { $in: ['issued', 'cancelled'] } };
   if (numbered) {
@@ -370,7 +412,7 @@ exports.calculate = async (req, res, next) => {
   try {
     const d = await draftFromBody(req.body || {});
     if (d.fatal) return bad(res, d.fatal);
-    return res.json({ success: true, invoice: { ...d.doc, placeOfSupplyName: gst.stateName(d.doc.placeOfSupply) }, problems: d.problems, amountInWords: gst.amountInWords(Math.max(0, d.doc.totals.grandTotalPaise)) });
+    return res.json({ success: true, invoice: { ...d.doc, placeOfSupplyName: gst.stateName(d.doc.placeOfSupply) }, linesMake: d.linesMake, problems: d.problems, amountInWords: gst.amountInWords(Math.max(0, d.doc.totals.grandTotalPaise)) });
   } catch (err) { next(err); }
 };
 
@@ -378,6 +420,7 @@ exports.createInvoice = async (req, res, next) => {
   try {
     const d = await draftFromBody(req.body || {});
     if (d.fatal) return bad(res, d.fatal);
+    if (d.docTypeConflict) return bad(res, d.docTypeConflict, { reason: 'doc_type_conflict' });
     const inv = await SalesInvoice.create({ ...d.doc, status: 'draft', createdBy: req.user._id });
     return res.status(201).json({ success: true, invoice: inv, problems: d.problems });
   } catch (err) { next(err); }
@@ -389,6 +432,7 @@ exports.updateInvoice = async (req, res, next) => {
     const cur = await SalesInvoice.findById(req.params.id).lean();
     if (!cur) return res.status(404).json({ success: false, message: 'Invoice not found.' });
     if (cur.status === 'cancelled') return res.status(409).json({ success: false, message: 'A cancelled invoice cannot be edited.' });
+    if (cur.status === 'converted') return res.status(409).json({ success: false, message: `This proforma was converted to ${cur.convertedToNumber || 'a tax invoice'}; it can no longer be edited.` });
 
     // Only the monthly flag (Repeat monthly / Stop / Resume): nothing else is
     // touched or recomputed. The stop time is server time.
@@ -403,8 +447,12 @@ exports.updateInvoice = async (req, res, next) => {
       const invoice = await SalesInvoice.findById(cur._id).lean();
       return res.json({ success: true, invoice, message: on ? `${cur.number} will repeat monthly.` : set.monthlyStoppedAt ? 'Monthly billing stopped for this client.' : 'Monthly billing turned off.' });
     }
-    const d = await draftFromBody({ party: cur.party, ...req.body });
+    // A numbered document keeps its kind: a sent proforma stays a proforma;
+    // an issued invoice cannot become one (checked below).
+    const body = cur.status === 'sent' && isProforma(cur) ? { ...req.body, docType: 'proforma' } : req.body;
+    const d = await draftFromBody({ party: cur.party, ...body });
     if (d.fatal) return bad(res, d.fatal);
+    if (d.docTypeConflict) return bad(res, d.docTypeConflict, { reason: 'doc_type_conflict' });
     const rev = Number(req.body?.rev);
 
     if (cur.status === 'draft') {
@@ -414,9 +462,32 @@ exports.updateInvoice = async (req, res, next) => {
       return res.json({ success: true, invoice, problems: d.problems });
     }
 
+    // A sent proforma: recomputed, its PI number kept. Non-statutory, so
+    // no date-order rule and nothing received to protect.
+    if (cur.status === 'sent' && isProforma(cur)) {
+      if (rev !== cur.rev) return res.status(409).json({ success: false, reason: 'stale', message: 'This proforma changed since you opened it. Reload it, then edit.' });
+      const problems = [...d.problems, ...(await issueProblems(d.doc, d.party))];
+      if (problems.length) return bad(res, problems[0], { reason: 'not_valid', problems });
+      const changed = financialChange(cur, d.doc);
+      const r = await SalesInvoice.updateOne(
+        { _id: cur._id, status: 'sent', rev: cur.rev, number: cur.number },
+        {
+          $set: { ...d.doc, partySnapshot: partySnapshotOf(d.party) },
+          $inc: { rev: 1 },
+          $push: { edits: { at: new Date(), by: req.user._id, byName: req.user.name, financial: changed.length > 0, changed, totalBeforePaise: cur.totals?.grandTotalPaise, totalAfterPaise: d.doc.totals.grandTotalPaise } },
+        },
+      );
+      if (!r.modifiedCount) return res.status(409).json({ success: false, reason: 'stale', message: 'This proforma was changed elsewhere. Reload it.' });
+      const invoice = await SalesInvoice.findById(cur._id).lean();
+      return res.json({ success: true, invoice, message: `Saved ${cur.number}.` });
+    }
+
     // An issued invoice: everything is recomputed, its number never changes,
     // and it must still be a valid invoice of the same kind.
     if (rev !== cur.rev) return res.status(409).json({ success: false, reason: 'stale', message: 'This invoice changed since you opened it. Reload it, then edit.' });
+    if (d.doc.docType === 'proforma') {
+      return bad(res, `${cur.number} is an issued ${cur.docType === 'bill_of_supply' ? 'bill of supply' : 'tax invoice'}; it cannot become a proforma.`, { reason: 'doc_type_change' });
+    }
     if (d.doc.docType !== cur.docType) {
       return bad(res, `This edit would turn ${cur.docType === 'tax_invoice' ? 'the tax invoice into a bill of supply' : 'the bill of supply into a tax invoice'}, which has its own number series. Cancel ${cur.number} and issue a new one instead.`, { reason: 'doc_type_change' });
     }
@@ -514,10 +585,12 @@ exports.issueInvoice = async (req, res, next) => {
       await session.withTransaction(async () => {
         const c = await DocumentCounter.findOneAndUpdate({ _id: key }, { $inc: { seq: 1 } }, { new: true, session });
         const number = gst.formatNumber(doc.docType, fy, c.seq);
-        const cash = doc.paymentMode === 'cash';
+        const proforma = isProforma(doc);
+        const cash = !proforma && doc.paymentMode === 'cash';
         const r = await SalesInvoice.updateOne({ _id: cur._id, status: 'draft', rev: cur.rev }, {
           $set: {
-            ...doc, status: 'issued', fy, seq: c.seq, number, issuedBy: req.user._id, issuedAt: now,
+            // A proforma is 'sent' (PI number), never 'issued'.
+            ...doc, status: proforma ? 'sent' : 'issued', fy, seq: c.seq, number, issuedBy: req.user._id, issuedAt: now,
             partySnapshot: {
               name: party.name, kind: party.kind, gstin: party.gstin, stateCode: party.stateCode,
               stateName: gst.stateName(party.stateCode), address: party.address, phone: party.phone,
@@ -562,14 +635,15 @@ exports.cancelInvoice = async (req, res, next) => {
     const reason = text(req.body?.reason, 300);
     if (!reason || reason.length < 5) return bad(res, 'Give the reason for cancelling (at least 5 characters).');
     const r = await SalesInvoice.updateOne(
-      { _id: req.params.id, status: 'issued', receivedPaise: { $lte: 0 } },
+      { _id: req.params.id, $or: [{ status: 'issued', receivedPaise: { $lte: 0 } }, { status: 'sent', docType: 'proforma' }] },
       { $set: { status: 'cancelled', cancelledAt: new Date(), cancelledBy: req.user._id, cancelReason: reason }, $inc: { rev: 1 } },
     );
     if (!r.modifiedCount) {
-      const cur = await SalesInvoice.findById(req.params.id).select('status receivedPaise').lean();
+      const cur = await SalesInvoice.findById(req.params.id).select('status receivedPaise docType convertedToNumber').lean();
       if (!cur) return res.status(404).json({ success: false, message: 'Invoice not found.' });
       if (cur.status === 'issued' && cur.receivedPaise > 0) return res.status(409).json({ success: false, message: 'Money has been received against this invoice, so it cannot be cancelled here. (Credit notes come in a later phase.)' });
-      return res.status(409).json({ success: false, message: `Only an issued invoice can be cancelled (this one is ${cur.status}).` });
+      if (cur.status === 'converted') return res.status(409).json({ success: false, message: `This proforma was converted to ${cur.convertedToNumber}; cancel that invoice instead if needed.` });
+      return res.status(409).json({ success: false, message: `Only an issued invoice${isProforma(cur) ? ' or a sent proforma' : ''} can be cancelled (this one is ${cur.status}).` });
     }
     return res.json({ success: true, message: 'Cancelled. Its number stays used and shows as cancelled.' });
   } catch (err) { next(err); }
@@ -610,12 +684,13 @@ exports.recordPayment = async (req, res, next) => {
 exports.listInvoices = async (req, res, next) => {
   try {
     const filter = {};
-    if (['draft', 'issued', 'cancelled'].includes(req.query.status)) filter.status = req.query.status;
+    if (['draft', 'issued', 'sent', 'converted', 'cancelled'].includes(req.query.status)) filter.status = req.query.status;
+    if (gst.ALL_DOC_TYPES.includes(req.query.docType)) filter.docType = req.query.docType;
     if (isObjectId(String(req.query.party || ''))) filter.party = req.query.party;
     const from = istDay(req.query.from); const to = istDay(req.query.to);
     if (from || to) filter.date = { ...(from ? { $gte: from } : {}), ...(to ? { $lte: to } : {}) };
     let list = await SalesInvoice.find(filter).sort({ date: -1, seq: -1, createdAt: -1 }).limit(500)
-      .select('status docType number date party partySnapshot serviceLocation totals receivedPaise paymentMode description createdAt isMonthly monthlyStoppedAt sourceTemplateId')
+      .select('status docType number date party partySnapshot serviceLocation totals receivedPaise paymentMode description createdAt isMonthly monthlyStoppedAt sourceTemplateId convertedToInvoiceId convertedToNumber proformaRef proformaNumber')
       .populate('party', 'name').lean();
     list = list.map((i) => ({ ...i, partyName: i.partySnapshot?.name || i.party?.name, paymentState: i.status === 'issued' ? paymentState(i) : null, balancePaise: i.status === 'issued' ? i.totals.grandTotalPaise - (i.receivedPaise || 0) : null }));
     if (['unpaid', 'partial', 'paid'].includes(req.query.payment)) list = list.filter((i) => i.paymentState === req.query.payment);
@@ -641,15 +716,114 @@ exports.getInvoice = async (req, res, next) => {
       invoice: { ...inv, party: inv.party?._id, paymentState: inv.status === 'issued' ? paymentState(inv) : null, balancePaise: inv.totals.grandTotalPaise - (inv.receivedPaise || 0) },
       problems,
       print: {
-        title: inv.docType === 'bill_of_supply' ? 'Bill of Supply' : 'Tax Invoice',
+        title: isProforma(inv) ? 'Proforma Invoice' : inv.docType === 'bill_of_supply' ? 'Bill of Supply' : 'Tax Invoice',
+        // A proforma: the non-ITC notice, printed prominently.
+        ...(isProforma(inv) ? { notice: PROFORMA_NOTICE } : {}),
         issuer: { ...CUSTOMER_ISSUER, stateCode: gst.SUPPLIER_STATE, stateName: gst.stateName(gst.SUPPLIER_STATE) },
         party,
         placeOfSupplyName: gst.stateName(inv.placeOfSupply),
         amountInWords: gst.amountInWords(Math.max(0, inv.totals.grandTotalPaise)),
         bank: settings?.bank, upiId: settings?.upiId, signatory: settings?.signatory || CUSTOMER_ISSUER.name,
         // This invoice's own terms, else the owner's (Settings), else the standard ones.
-        terms: inv.terms || settings?.terms || DEFAULT_TERMS,
+        // A proforma: its own terms, else the proforma terms (never the tax-invoice ones).
+        terms: isProforma(inv) ? (inv.terms || PROFORMA_TERMS) : (inv.terms || settings?.terms || DEFAULT_TERMS),
       },
+    });
+  } catch (err) { next(err); }
+};
+
+// ════════════════════════════════════════════════════════════
+// Proforma → tax invoice
+// ════════════════════════════════════════════════════════════
+// The party as frozen on a numbered document.
+const partySnapshotOf = (party) => ({
+  name: party.name, kind: party.kind, gstin: party.gstin, stateCode: party.stateCode,
+  stateName: gst.stateName(party.stateCode), address: party.address, phone: party.phone,
+});
+
+// The highest proforma number used in a financial year (any status), or 0.
+async function lastProformaSeq(fy) {
+  const top = await SalesInvoice.findOne({ docType: 'proforma', fy, seq: { $gt: 0 } }).sort({ seq: -1 }).select('seq').lean();
+  return top?.seq || 0;
+}
+
+/**
+ * POST /invoices/:id/convert-to-tax-invoice { rev, date? }
+ * A NEW invoice from a draft or sent proforma: the same party, place of
+ * supply, lines, discounts, GST rates, round-off, site, description,
+ * transport and own terms; dated today (IST) or `date`; checked exactly
+ * as issuing is; given the next real number. It is a tax invoice — or a
+ * bill of supply when every line is exempt/nil/non-GST (the law decides,
+ * from the lines). In the same transaction the proforma becomes
+ * 'converted' and both are linked. The proforma is never deleted.
+ */
+exports.convertProforma = async (req, res, next) => {
+  try {
+    if (!isObjectId(String(req.params.id))) return res.status(404).json({ success: false, message: 'Invoice not found.' });
+    const cur = await SalesInvoice.findById(req.params.id).lean();
+    if (!cur) return res.status(404).json({ success: false, message: 'Invoice not found.' });
+    if (!isProforma(cur)) return res.status(409).json({ success: false, message: 'Only a proforma invoice can be converted.' });
+    if (cur.status === 'converted') {
+      return res.status(409).json({ success: false, reason: 'already_converted', message: `${cur.number || 'This proforma'} was already converted to ${cur.convertedToNumber}.`, convertedToInvoiceId: cur.convertedToInvoiceId, convertedToNumber: cur.convertedToNumber });
+    }
+    if (!['draft', 'sent'].includes(cur.status)) return res.status(409).json({ success: false, message: `A ${cur.status} proforma cannot be converted.` });
+    if (Number(req.body?.rev) !== cur.rev) return res.status(409).json({ success: false, reason: 'stale', message: 'This proforma changed since you opened it. Reload it, then convert.' });
+    const date = req.body?.date ? istDay(req.body.date) : istToday();
+    if (!date) return bad(res, 'The invoice date must be a date (YYYY-MM-DD).');
+
+    // Recomputed from the proforma's lines and the party as it is now; the
+    // lines decide tax invoice vs bill of supply.
+    const party = await Party.findById(cur.party).lean();
+    const d = await draftFromBody({
+      ...cur,
+      docType: undefined,
+      paymentMode: 'credit',
+      date: fmtDay(date),
+      lines: cur.lines.map((l) => ({ ...l, qty: String(l.qtyMilli / 1000), rate: String(l.ratePaise / 100), discount: l.discountPercent == null && l.discountPaise != null ? String(l.discountPaise / 100) : undefined })),
+    }, { party });
+    if (d.fatal) return bad(res, d.fatal);
+    const problems = [...d.problems, ...(await issueProblems(d.doc, party))];
+    if (problems.length) return bad(res, problems[0], { reason: 'not_ready', problems });
+
+    const { doc } = d;
+    const fy = gst.financialYear(doc.date);
+    const key = `${doc.docType}:${fy}`;
+    await ensureCounter(key);
+
+    const now = new Date();
+    const session = await mongoose.startSession();
+    let created;
+    try {
+      await session.withTransaction(async () => {
+        const c = await DocumentCounter.findOneAndUpdate({ _id: key }, { $inc: { seq: 1 } }, { new: true, session });
+        const number = gst.formatNumber(doc.docType, fy, c.seq);
+        const [inv] = await SalesInvoice.create([{
+          ...doc, status: 'issued', fy, seq: c.seq, number,
+          createdBy: req.user._id, issuedBy: req.user._id, issuedAt: now,
+          partySnapshot: partySnapshotOf(party),
+          proformaRef: cur._id, proformaNumber: cur.number,
+        }], { session });
+        // Converted or changed meanwhile: abort, so no number is used up.
+        const r = await SalesInvoice.updateOne(
+          { _id: cur._id, docType: 'proforma', status: cur.status, rev: cur.rev, convertedToInvoiceId: null },
+          { $set: { status: 'converted', convertedToInvoiceId: inv._id, convertedToNumber: number, convertedAt: now, convertedBy: req.user._id }, $inc: { rev: 1 } },
+          { session },
+        );
+        if (!r.modifiedCount) throw Object.assign(new Error('stale'), { stale: true });
+        created = inv;
+      });
+    } catch (err) {
+      if (err?.stale) return res.status(409).json({ success: false, reason: 'stale', message: 'This proforma was converted or changed elsewhere. Reload it.' });
+      throw err;
+    } finally {
+      await session.endSession();
+    }
+    console.info(`[invoicing] converted proforma ${cur.number || cur._id} → ${created.number} (${doc.docType}) total=${doc.totals.grandTotalPaise}p by=${req.user._id}`);
+    const invoice = await SalesInvoice.findById(created._id).lean();
+    const what = doc.docType === 'bill_of_supply' ? 'bill of supply' : 'tax invoice';
+    return res.status(201).json({
+      success: true, invoice,
+      message: `Converted ${cur.number || 'the proforma'} to ${what} ${invoice.number}.${doc.docType === 'bill_of_supply' ? ' Every line is exempt, so it is a bill of supply.' : ''}`,
     });
   } catch (err) { next(err); }
 };
@@ -668,8 +842,14 @@ exports.getSettings = async (req, res, next) => {
       const next = c ? c.seq + 1 : Number(start || 1);
       return { docType, fy, key, started: !!c, next, nextNumber: gst.formatNumber(docType, fy, next) };
     }));
+    // Proforma numbers: non-statutory, so the next number can be changed at
+    // any time (not to one already used this year).
+    const pKey = `proforma:${fy}`;
+    const [pc, pTop] = await Promise.all([DocumentCounter.findById(pKey).lean(), lastProformaSeq(fy)]);
+    const pNext = pc ? pc.seq + 1 : Number(settings.seriesStart?.[pKey] || 1);
+    const proformaSeries = { docType: 'proforma', fy, key: pKey, started: !!pc, next: pNext, nextNumber: gst.formatNumber('proforma', fy, pNext), lastUsed: pTop, editable: true };
     // Terms as printed: the owner's when saved, else the standard ones.
-    return res.json({ success: true, settings: { ...settings, terms: settings.terms || DEFAULT_TERMS }, defaultTerms: DEFAULT_TERMS, series, states: Object.entries(gst.STATES).map(([code, name]) => ({ code: String(code).padStart(2, '0'), name })), supplierState: gst.SUPPLIER_STATE, issuer: CUSTOMER_ISSUER });
+    return res.json({ success: true, settings: { ...settings, terms: settings.terms || DEFAULT_TERMS }, defaultTerms: DEFAULT_TERMS, proformaTerms: PROFORMA_TERMS, series, proformaSeries, states: Object.entries(gst.STATES).map(([code, name]) => ({ code: String(code).padStart(2, '0'), name })), supplierState: gst.SUPPLIER_STATE, issuer: CUSTOMER_ISSUER });
   } catch (err) { next(err); }
 };
 
@@ -702,10 +882,20 @@ exports.setSeriesStart = async (req, res, next) => {
   try {
     const { docType, fy } = req.body || {};
     const start = Number(req.body?.next);
-    if (!gst.DOC_TYPES.includes(docType)) return bad(res, 'Unknown series.');
+    if (!gst.ALL_DOC_TYPES.includes(docType)) return bad(res, 'Unknown series.');
     if (!/^\d{4}-\d{2}$/.test(String(fy || ''))) return bad(res, 'Financial year looks like 2026-27.');
     if (!Number.isInteger(start) || start < 1 || start > 99999) return bad(res, 'The next number must be a whole number from 1.');
     const key = `${docType}:${fy}`;
+    // Proforma (non-statutory): may be moved at any time, up or down, but
+    // never onto a number already used this year.
+    if (docType === 'proforma') {
+      const top = await lastProformaSeq(fy);
+      if (top && start <= top) return res.status(409).json({ success: false, message: `${gst.formatNumber('proforma', fy, top)} is already used; the next proforma number must be above ${top}.` });
+      await DocumentCounter.updateOne({ _id: key }, { $set: { seq: start - 1 } }, { upsert: true });
+      await BillingSettings.updateOne({ _id: 'default' }, { $set: { [`seriesStart.${key}`]: start, updatedBy: req.user._id } }, { upsert: true });
+      console.info(`[invoicing] proforma series ${fy} next=${start} by=${req.user._id}`);
+      return res.json({ success: true, nextNumber: gst.formatNumber('proforma', fy, start) });
+    }
     if (await DocumentCounter.exists({ _id: key })) {
       return res.status(409).json({ success: false, message: `${gst.formatNumber(docType, fy, 1).replace(/1$/, '…')} has already started numbering in the CRM; its next number can no longer be changed.` });
     }
@@ -1008,4 +1198,4 @@ exports.generateMonthlyDrafts = async (req, res, next) => {
   }
 };
 
-exports._internals = { istDay, fmtDay, paymentState, draftFromBody, issueProblems, financialChange, restartPlan, deleteCancelledPlan, targetMonth, isMonthlyOnlyUpdate, draftBodyFromTemplate };
+exports._internals = { istDay, fmtDay, paymentState, draftFromBody, issueProblems, financialChange, restartPlan, deleteCancelledPlan, targetMonth, isMonthlyOnlyUpdate, draftBodyFromTemplate, PROFORMA_NOTICE };
